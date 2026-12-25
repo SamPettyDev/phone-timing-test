@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en-NZ">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Phone timing test</title>
+<!-- Throwaway test page. No athlete names, no network requests. Results stay in this browser. -->
+<style>
+  :root { --ink:#10201a; --paper:#f3f6f2; --card:#fff; --line:#c9d3cc; --soft:#4d5f56; --lap:#0b6b43; --rep:#8a3b12; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.45 system-ui,sans-serif; }
+  main { max-width:560px; margin:auto; padding:max(12px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom)); }
+  h1 { font-size:16px; margin:0; }
+  h2 { font-size:18px; margin:24px 0 8px; }
+  #clock { font-size:min(28vw,150px); line-height:1.1; font-weight:700; text-align:center; font-variant-numeric:tabular-nums; }
+  #clock small { font-size:.42em; }
+  #repline { text-align:center; margin:0 0 10px; color:var(--soft); font-variant-numeric:tabular-nums; }
+  .press { display:block; width:100%; border:0; border-radius:14px; color:#fff; font:700 30px system-ui,sans-serif;
+    touch-action:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; -webkit-tap-highlight-color:transparent; }
+  .press:active { filter:brightness(1.35); }
+  #start, #lap { height:200px; background:var(--lap); }
+  #rep { height:84px; margin-top:12px; background:var(--rep); font-size:23px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin:10px 0; }
+  .card h3 { margin:0 0 2px; font-size:16px; }
+  .card p { margin:4px 0; }
+  .how { color:var(--soft); font-size:15px; }
+  .result { font-weight:650; font-variant-numeric:tabular-nums; }
+  #warn { background:#7d1212; color:#fff; padding:10px 14px; border-radius:10px; margin:10px 0; }
+  .plain { min-height:46px; padding:8px 16px; border:1px solid var(--ink); border-radius:10px; background:var(--card); color:var(--ink); font:600 16px system-ui,sans-serif; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; }
+  textarea { width:100%; height:240px; margin-top:12px; font:13px/1.4 ui-monospace,monospace; border:1px solid var(--line); border-radius:10px; padding:10px; background:var(--card); color:var(--ink); }
+  :focus-visible { outline:3px solid #1d5fd1; outline-offset:2px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Phone timing test</h1>
+  <div id="warn" role="alert" hidden></div>
+  <div id="clock">0:00<small>.0</small></div>
+  <p id="repline">Not started</p>
+  <button id="start" class="press">Start</button>
+  <div id="running" hidden>
+    <button id="lap" class="press">Lap</button>
+    <button id="rep" class="press">Rep complete</button>
+  </div>
+
+  <h2>Results</h2>
+  <div class="card">
+    <h3>1. Quick presses</h3>
+    <p class="how">Press Lap exactly 8 times as fast as you can, then Rep complete. It should count 8.</p>
+    <p class="result" id="r-press"></p>
+  </div>
+  <div class="card">
+    <h3>2. Screen stays awake</h3>
+    <p class="how">Leave the phone alone for longer than its usual screen timeout.</p>
+    <p class="result" id="r-wake"></p>
+  </div>
+  <div class="card">
+    <h3>3. Time after locking</h3>
+    <p class="how">Start this and a real stopwatch together. Lock the phone for 2 minutes and unlock it. Press Lap as you stop the stopwatch, then compare the two.</p>
+    <p class="result" id="r-lock"></p>
+  </div>
+  <div class="card">
+    <h3>4. Volume buttons</h3>
+    <p class="how">With this page open, press volume up and down 3 times each.</p>
+    <p class="result" id="r-vol"></p>
+  </div>
+  <div class="card">
+    <h3>5. Nothing lost on closing</h3>
+    <p class="how">Press Lap a few times, close the page fully and reopen it. The clock and laps should still be here.</p>
+    <p class="result" id="r-save"></p>
+  </div>
+
+  <div class="row">
+    <button id="copy" class="plain">Copy results</button>
+    <button id="reset" class="plain">Clear and start again</button>
+  </div>
+  <p id="copied" role="status"></p>
+  <textarea id="report" readonly aria-label="Full results"></textarea>
+</main>
+<script>
+'use strict';
+const KEY = 'phone-timing-test-v1';
+const $ = id => document.getElementById(id);
+const loadId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+let events = [], lock = null, asking = false, saveError = '', dirty = true;
+let stretchFrom = Date.now(), lastTick = Date.now(), bestStretch = 0;
+
+// ---------- saving: every event is added to the end and saved at once ----------
+try { events = JSON.parse(localStorage.getItem(KEY)) || []; }
+catch (e) { saveError = 'Saved results could not be read: ' + e.message; }
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(events)); saveError = ''; }
+  catch (e) { saveError = 'NOT SAVED. This browser refused to store the results: ' + e.message; }
+}
+function add(type, extra, at) {
+  const e = Object.assign({ type, wall: at ? at.wall : Date.now(), mono: at ? at.mono : performance.now(), load: loadId }, extra);
+  events.push(e); save(); dirty = true;
+  return e;
+}
+
+// ---------- reading the record ----------
+const first = type => events.find(e => e.type === type);
+const all = type => events.filter(e => e.type === type);
+const secs = ms => (ms / 1000).toFixed(2) + ' s';
+function clockText(ms) {
+  const t = Math.floor(Math.max(0, ms) / 100), s = Math.floor(t / 10);
+  return [Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'), '.' + (t % 10)];
+}
+function reps() {
+  const out = [{ laps: [], done: null }];
+  for (const e of events) {
+    if (e.type === 'lap') out[out.length - 1].laps.push(e);
+    if (e.type === 'rep') { out[out.length - 1].done = e; out.push({ laps: [], done: null }); }
+  }
+  return out;
+}
+// The time of day keeps going while a phone sleeps. The browser's own timer may pause.
+function gaps(laps) { return laps.slice(1).map((l, i) => l.load === laps[i].load ? l.mono - laps[i].mono : l.wall - laps[i].wall); }
+function pressText(rep) {
+  const g = gaps(rep.laps), n = rep.laps.length;
+  if (n < 2) return n + (n === 1 ? ' press' : ' presses');
+  return n + ' presses in ' + secs(g.reduce((a, b) => a + b, 0)) + ', shortest gap ' + secs(Math.min(...g));
+}
+function aways() {
+  const out = []; let hid = null;
+  for (const e of events) {
+    if (e.type === 'hidden') hid = e;
+    if (e.type === 'visible' && hid) {
+      const same = hid.load === e.load;
+      out.push({ wall: e.wall - hid.wall, mono: same ? e.mono - hid.mono : null });
+      hid = null;
+    }
+  }
+  return out;
+}
+
+// ---------- buttons: timed when the finger lands, not when it lifts ----------
+function onPress(id, fn) {
+  const b = $(id);
+  b.addEventListener('pointerdown', ev => {
+    const at = { wall: Date.now(), mono: performance.now() };
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    fn(at, Math.max(0, Math.round(at.mono - ev.timeStamp)));
+  });
+  b.addEventListener('click', ev => { // keyboard and screen reader presses only
+    if (ev.detail === 0 && ev.pointerType !== 'touch' && ev.pointerType !== 'mouse') fn({ wall: Date.now(), mono: performance.now() }, 0);
+  });
+  b.addEventListener('contextmenu', ev => ev.preventDefault());
+}
+onPress('start', at => { if (!first('start')) { add('start', {}, at); stretchFrom = at.wall; bestStretch = 0; draw(); } });
+onPress('lap', (at, delay) => { add('lap', { delay }, at); });
+onPress('rep', (at, delay) => { add('rep', { delay }, at); });
+
+// ---------- screen awake ----------
+async function keepAwake() {
+  if (lock || asking || !first('start') || document.visibilityState !== 'visible') return;
+  const previous = events.filter(e => e.type.startsWith('wake-')).pop();
+  if (!('wakeLock' in navigator)) {
+    if (!previous || previous.load !== loadId) add('wake-unavailable', { why: isSecureContext ? 'not supported by this browser' : 'page is not on a secure https address' });
+    return;
+  }
+  asking = true;
+  try {
+    const got = await navigator.wakeLock.request('screen');
+    lock = got; add('wake-on');
+    got.addEventListener('release', () => { if (lock === got) { lock = null; add('wake-off'); } });
+  } catch (e) {
+    if (!previous || previous.type !== 'wake-refused' || previous.load !== loadId) add('wake-refused', { why: e.name + ': ' + e.message });
+  } finally { asking = false; }
+}
+document.addEventListener('pointerup', keepAwake);
+document.addEventListener('click', keepAwake);
+document.addEventListener('pointerdown', () => { stretchFrom = Date.now(); }, true);
+
+// ---------- locking, switching away, closing ----------
+document.addEventListener('visibilitychange', () => {
+  if (first('start')) add(document.visibilityState === 'hidden' ? 'hidden' : 'visible');
+  stretchFrom = lastTick = Date.now();
+  keepAwake();
+});
+if (first('start')) add('reopened');
+
+// ---------- volume buttons: log any key the browser passes on ----------
+const VOLUME_CODES = [24, 25, 174, 175, 182, 183];
+addEventListener('keydown', e => {
+  const volume = /volume/i.test(e.key + ' ' + e.code) || VOLUME_CODES.includes(e.keyCode);
+  if (volume) e.preventDefault();
+  if (!e.repeat) add('key', { key: e.key, code: e.code, keyCode: e.keyCode, volume });
+}, true);
+
+// ---------- display ----------
+function set(id, text) { if ($(id).textContent !== text) $(id).textContent = text; }
+function results() {
+  const list = reps(), current = list[list.length - 1], finished = list.filter(r => r.done);
+  const last = finished[finished.length - 1];
+  set('r-press', last
+    ? 'Rep ' + finished.length + ': ' + pressText(last) + (last.laps.length === 8 && gaps(last.laps).reduce((a, b) => a + b, 0) <= 2000 ? '. All 8 recorded within 2 s.' : '.')
+    : 'Not tested yet');
+
+  const w = events.filter(e => e.type.startsWith('wake-')).pop();
+  const wake = !w ? 'Not tested yet' : lock ? 'Stay-awake is on'
+    : w.type === 'wake-off' ? 'Stay-awake was switched off by the phone'
+    : w.type === 'wake-on' ? 'Stay-awake is off. Tap the page to turn it back on'
+    : 'Stay-awake is not working (' + w.why + ')';
+  set('r-wake', wake + (first('start') ? '. Longest untouched with the screen on: ' + Math.floor(bestStretch / 1000) + ' s.' : ''));
+
+  const a = aways().pop();
+  set('r-lock', !a ? 'Not tested yet' : 'Last time away: ' + secs(a.wall) + ' by time of day, ' +
+    (a.mono === null ? 'browser timer restarted because the page was reloaded.' : secs(a.mono) + ' by browser timer. Difference ' + secs(Math.abs(a.wall - a.mono)) + '.'));
+
+  const keys = all('key'), vol = keys.filter(k => k.volume);
+  set('r-vol', vol.length ? 'Noticed: ' + vol.length + ' volume presses' : keys.length ? 'No volume presses noticed (' + keys.length + ' other keys)' : 'Nothing noticed so far');
+
+  const re = all('reopened').length;
+  set('r-save', re ? 'Reopened ' + re + (re === 1 ? ' time' : ' times') + '. ' + all('lap').length + ' laps on record.' : 'Not tested yet');
+
+  const s = first('start');
+  set('repline', s ? 'Rep ' + list.length + ' · ' + current.laps.length + (current.laps.length === 1 ? ' lap' : ' laps') +
+    (current.laps.length ? ' · last ' + clockText(current.laps[current.laps.length - 1].wall - s.wall).join('') : '') : 'Not started');
+  $('start').hidden = !!s; $('running').hidden = !s;
+  $('warn').hidden = !saveError; set('warn', saveError);
+  $('report').value = report();
+}
+function report() {
+  const s = first('start');
+  const lines = ['PHONE TIMING TEST', 'Browser: ' + navigator.userAgent,
+    'Secure address: ' + (isSecureContext ? 'yes' : 'no') + ' · Opened from home screen: ' + (matchMedia('(display-mode: standalone)').matches || navigator.standalone ? 'yes' : 'no'),
+    '1 Quick presses: ' + $('r-press').textContent, '2 Screen awake: ' + $('r-wake').textContent, '3 After locking: ' + $('r-lock').textContent,
+    '4 Volume buttons: ' + $('r-vol').textContent, '5 Nothing lost: ' + $('r-save').textContent, ''];
+  if (saveError) lines.push(saveError, '');
+  if (s) {
+    lines.push('Started ' + new Date(s.wall).toLocaleString('en-NZ'), 'Time since start | event');
+    for (const e of events) lines.push(clockText(e.wall - s.wall).join('') + ' | ' + e.type +
+      (e.delay !== undefined ? ' (handled ' + e.delay + ' ms after touch)' : '') + (e.why ? ' (' + e.why + ')' : '') +
+      (e.type === 'key' ? ' (' + (e.key || '?') + ', code ' + e.keyCode + ')' : ''));
+  }
+  return lines.join('\n');
+}
+function draw() {
+  const s = first('start'), now = Date.now();
+  const [main, tenth] = clockText(s ? now - s.wall : 0);
+  $('clock').firstChild.data = main; set2(tenth);
+  if (now - lastTick > 3000) stretchFrom = now; // page was paused, so don't count that time
+  lastTick = now;
+  if (s && document.visibilityState === 'visible') {
+    const before = Math.floor(bestStretch / 1000);
+    bestStretch = Math.max(bestStretch, now - stretchFrom);
+    if (Math.floor(bestStretch / 1000) !== before) dirty = true;
+  }
+  if (dirty) { dirty = false; results(); }
+}
+function set2(t) { const el = $('clock').querySelector('small'); if (el.textContent !== t) el.textContent = t; }
+setInterval(draw, 50);
+draw();
+
+// ---------- copy and clear ----------
+$('copy').addEventListener('click', async () => {
+  results();
+  let ok = false;
+  try { await navigator.clipboard.writeText($('report').value); ok = true; }
+  catch (e) { $('report').focus(); $('report').select(); try { ok = document.execCommand('copy'); } catch (_) {} }
+  set('copied', ok ? 'Copied.' : 'Copy was blocked. Select the text below and copy it.');
+});
+let armed = 0;
+$('reset').addEventListener('click', () => {
+  if (Date.now() - armed > 4000) {
+    armed = Date.now(); set('reset', 'Tap again to clear');
+    setTimeout(() => set('reset', 'Clear and start again'), 4000);
+    return;
+  }
+  armed = 0; events = []; save(); bestStretch = 0; set('reset', 'Clear and start again'); set('copied', '');
+  const l = lock; lock = null; if (l) l.release();
+  dirty = true; draw(); scrollTo(0, 0);
+});
+</script>
+</body>
+</html>
