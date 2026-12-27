@@ -5,6 +5,9 @@ on:
     paths: ['android/**', '.github/workflows/android.yml']
 permissions:
   contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: android-test-${{ github.run_number }}
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,20 +18,35 @@ jobs:
         run: |
           bash android/build.sh 2>&1 | tee build.log || { grep -E 'error|Error|ERROR' build.log | head -8 | sed 's/^/::error::/'; exit 1; }
         shell: bash
+      # Published before the simulated test, so a simulator problem cannot block the download.
+      - name: Publish the download
+        run: gh release create "$TAG" android/out/timing-test.apk --title "Android volume button test $GITHUB_RUN_NUMBER (untested)" --notes "Throwaway test app. It builds, but the buttons have not been tested. Uninstall any earlier version first." --target "$GITHUB_SHA"
       - name: Start a simulated phone
+        env:
+          # The tools that create and start the simulated phone otherwise use different folders.
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
           T=$ANDROID_HOME/cmdline-tools/latest/bin; IMG='system-images;android-34;google_apis;x86_64'
-          yes | $T/sdkmanager --install emulator platform-tools "$IMG" > /dev/null || true
+          EMU=$ANDROID_HOME/emulator/emulator; ADB=$ANDROID_HOME/platform-tools/adb
+          mkdir -p "$ANDROID_AVD_HOME"
+          yes 2>/dev/null | $T/sdkmanager --install emulator platform-tools "$IMG" > sdk.log || { echo "::error::Simulator install failed"; tail -20 sdk.log; exit 1; }
           echo no | $T/avdmanager create avd -n t -k "$IMG" -d pixel_5
+          $EMU -list-avds | grep -qx t || { echo "::error::The simulator cannot find the simulated phone"; exit 1; }
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          nohup $ANDROID_HOME/emulator/emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
-          timeout 400 $ANDROID_HOME/platform-tools/adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { echo "::error::Simulated phone did not start"; tail -20 emulator.log; exit 1; }
+          nohup $EMU -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          PID=$!; BOOTED=
+          for i in $(seq 1 130); do
+            kill -0 $PID 2>/dev/null || { echo "::error::The simulator quit"; tail -20 emulator.log; exit 1; }
+            if [ "$(timeout 10 $ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then BOOTED=1; break; fi
+            sleep 3
+          done
+          [ -n "$BOOTED" ] || { echo "::error::Simulated phone did not start in time"; tail -20 emulator.log; exit 1; }
           sleep 10
       - name: Press the buttons
         run: bash android/simulate.sh android/out/timing-test.apk
-      - name: Publish the download
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "android-test-$GITHUB_RUN_NUMBER" android/out/timing-test.apk screenshot.png --title "Android volume button test $GITHUB_RUN_NUMBER" --notes "Throwaway test app. Uninstall any earlier version first." --target "$GITHUB_SHA"
+      - name: Mark the download as tested
+        run: |
+          gh release upload "$TAG" screenshot.png
+          gh release edit "$TAG" --title "Android volume button test $GITHUB_RUN_NUMBER (simulator tested)" --notes "Throwaway test app. The volume buttons worked on a simulated phone. Uninstall any earlier version first."
